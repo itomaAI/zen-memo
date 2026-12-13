@@ -16,7 +16,7 @@
    - GitHub API と gist の raw: 一切触らない。同期データをキャッシュすると古い本文を掴む。
    ======================================================== */
 
-const VERSION = '2026-09-25.1';          /* デプロイのたびに上げる */
+const VERSION = '2026-12-13.1';          /* デプロイのたびに上げる */
 const SHELL   = 'zen-memo-shell-' + VERSION;
 const RUNTIME = 'zen-memo-runtime';      /* CDN 用。版に紐付けない（毎回落とし直さないため） */
 const VENDOR  = 'zen-memo-vendor';       /* 写し用。版に紐付けない */

@@ -267,7 +267,19 @@ class GistClient {
 
     const manifest = this.readManifest(remoteGist);
     const tombstones = await this.db.pruneTombstones();
-    const lastSync = Number(await this.db.getSetting('last_sync_at', 0)) || 0;
+
+    /* 競合の判定（2026-12-13 に Tsumu と同じ形へ改めた）
+       note.base = 前回この端末が Gist と揃えたときの updatedAt（端末側だけが持つ。Gist には書かない）。
+       「向こうが変わった」= リモートの updatedAt ≠ base、「こちらが変わった」= updatedAt ≠ base。
+       時計の進み具合（どちらが新しいか）では判定しない。以前は「リモートが新しいときだけ」退避していたため、
+       後から書いた側が黙って勝ち、先に書いた側の編集が消えることがあった。
+       base が無いメモ（この版より前のデータ・未同期の新規）は、こちらが変わったものとして扱う。 */
+    const changedHere = (n) => n.base === undefined || (n.updatedAt || 0) !== n.base;
+    const pad = (n) => String(n).padStart(2, '0');
+    const conflictTitle = (title, ts) => {
+      const d = new Date(ts || Date.now());
+      return `${title || DEFAULT_TITLE}（競合 ${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}）`;
+    };
 
     /* ---------- Remote → Local ---------- */
     onProgress('リモートの変更を取り込み中...');
@@ -283,10 +295,15 @@ class GistClient {
       const local = localById.get(noteId);
       const tomb = Number(tombstones[noteId]) || 0;
 
-      // こちらで消したあとに向こうが変わっていないなら、取り込まない（復活させない）
-      if (tomb && tomb >= remoteUpdated) continue;
-      // ローカルの方が新しい（か同着）なら触らない
-      if (local && remoteUpdated <= (local.updatedAt || 0)) continue;
+      if (!local) {
+        // こちらで消したあとに向こうが変わっていないなら、取り込まない（復活させない）
+        if (tomb && tomb >= remoteUpdated) continue;
+      } else {
+        const remoteChanged = local.base === undefined
+          ? remoteUpdated !== (local.updatedAt || 0)
+          : remoteUpdated !== local.base;
+        if (!remoteChanged) continue;   // 向こうは前回のまま（こちらの変更は後で送る）
+      }
 
       let content = fileObj.content || '';
       if (fileObj.truncated) {
@@ -298,39 +315,50 @@ class GistClient {
         content = raw;
       }
 
-      // 双方に手が入っていた場合は、ローカル版を別のメモとして退避してから上書きする
-      if (local && (local.updatedAt || 0) > lastSync) {
-        const stamp = new Date(local.updatedAt || Date.now());
-        const pad = (n) => String(n).padStart(2, '0');
-        await this.db.saveNote({
-          id: `${local.id}-conflict-${local.updatedAt || Date.now()}`,
-          title: `${local.title || DEFAULT_TITLE}（競合 ${stamp.getFullYear()}-${pad(stamp.getMonth() + 1)}-${pad(stamp.getDate())} ${pad(stamp.getHours())}:${pad(stamp.getMinutes())}）`,
-          content: local.content || '',
-          createdAt: local.createdAt || local.updatedAt || Date.now(),
-          updatedAt: local.updatedAt || Date.now()
-        }, { touch: false });
-        conflicts++;
-      }
-
-      if (tomb) delete tombstones[noteId];   // 向こうで編集されていた＝復活を受け入れる
-
-      await this.db.saveNote({
+      const remoteNote = {
         id: noteId,
         title: meta.title || DEFAULT_TITLE,
         content,
         createdAt: Number(meta.createdAt) || Date.now(),
-        updatedAt: remoteUpdated || Date.now()
-      }, { touch: false });
+        updatedAt: remoteUpdated || Date.now(),
+        base: remoteUpdated || undefined
+      };
+
+      if (local && changedHere(local) && (local.content || '') !== content) {
+        // 両方で書き換えられていた: 新しい方を元の id に、古い方を「（競合 日時）」の別のメモとして残す（どちらも消さない）
+        const localWins = (local.updatedAt || 0) > remoteUpdated;
+        const lose = localWins ? remoteNote : local;
+        await this.db.saveNote({
+          id: `${noteId}-conflict-${lose.updatedAt || Date.now()}`,
+          title: conflictTitle(lose.title, lose.updatedAt),
+          content: lose.content || '',
+          createdAt: lose.createdAt || lose.updatedAt || Date.now(),
+          updatedAt: lose.updatedAt || Date.now()
+        }, { touch: false });
+        conflicts++;
+        if (localWins) {
+          // こちらの版を残す。base は向こうの版にしておくので、この後の送信で向こうへ渡る
+          await this.db.putIfExists(noteId, { base: remoteUpdated }, { touch: false });
+          continue;
+        }
+      }
+
+      if (tomb) delete tombstones[noteId];   // 向こうで編集されていた＝復活を受け入れる
+      await this.db.saveNote(remoteNote, { touch: false });
       pulled++;
     }
 
-    /* ---------- リモートの削除をこちらへ ---------- */
+    /* ---------- リモートの削除をこちらへ（こちらで手を入れていないものだけ消す） ---------- */
     for (const [noteId, ts] of Object.entries(manifest.deleted)) {
       const local = localById.get(noteId);
-      if (local && (local.updatedAt || 0) <= (Number(ts) || 0)) {
+      if (!local) continue;
+      const untouched = local.base !== undefined ? !changedHere(local) : (local.updatedAt || 0) <= (Number(ts) || 0);
+      if (untouched) {
         await this.db.deleteNote(noteId);
         tombstones[noteId] = Number(ts);
         removedLocal++;
+      } else {
+        delete manifest.deleted[noteId];   // 消された後にこちらで書き直していた。残して、向こうへ送り直す
       }
     }
 
@@ -338,15 +366,18 @@ class GistClient {
     onProgress('ローカルの変更を送信中...');
     const refreshedLocal = await this.db.getAllNotes();
     const files = {};
+    const notSent = new Set();   // 大きすぎて送れなかったメモ（揃った印を付けない）
 
     for (const note of refreshedLocal) {
       const meta = manifest.notes[note.id];
-      if (meta && (Number(meta.updatedAt) || 0) >= (note.updatedAt || 0)) continue;
+      if (meta && (Number(meta.updatedAt) || 0) === (note.updatedAt || 0)) continue;   // 向こうと同じ版
+      if (meta && !changedHere(note)) continue;                                        // こちらは前回から手付かず
 
       const body = (note.content && note.content.trim()) ? note.content : `# ${note.title || DEFAULT_TITLE}\n`;
       const bytes = this.byteLength(body);
       if (bytes > MAX_GIST_FILE_BYTES) {
         warnings.push(`「${note.title || note.id}」は ${(bytes / 1048576).toFixed(1)}MB あり Gist に載らないため送信を見送りました（画像を減らしてください）。`);
+        notSent.add(note.id);
         continue;
       }
 
@@ -403,6 +434,15 @@ class GistClient {
 
     await this.db.setTombstones(tombstones);
     await this.db.setSetting('last_sync_at', Date.now());
+
+    /* 揃った印（base）を付ける。送れなかったメモには付けない。
+       putIfExists は書く直前に読み直すので、同期中に打鍵された分は updatedAt が進んでいて、次の同期で送られる */
+    for (const note of await this.db.getAllNotes()) {
+      if (notSent.has(note.id) || note.base === note.updatedAt) continue;
+      const remote = manifest.notes[note.id];
+      if (!remote || (Number(remote.updatedAt) || 0) !== (note.updatedAt || 0)) continue;
+      await this.db.putIfExists(note.id, { base: note.updatedAt }, { touch: false });
+    }
 
     const finalNotes = await this.db.getAllNotes();
     return {
