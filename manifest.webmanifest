@@ -4,7 +4,7 @@
   "description": "思考を邪魔しない、極小の WYSIWYG メモ。",
   "lang": "ja",
   "dir": "auto",
-  "id": "./",
+  "id": "/zen-memo/",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
